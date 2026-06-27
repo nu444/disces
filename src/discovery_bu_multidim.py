@@ -2316,3 +2316,421 @@ def adapt_sample_multidim(sample):
     sample.set_sample(new_sampleset)
     sample.set_sample_typeset()
     return sample
+
+
+# ============================================================================
+# Hybrid BFS-DFS Parallel Discovery Functions (Alternative Approach)
+# ============================================================================
+
+def _set_hybrid_globals(sample, supp, alphabet, max_query_length, patternset, parent_dict=None, dict_iter=None, all_patternset_local=None):
+    """Set immutable global variables on worker nodes for hybrid approach."""
+    import sys
+    current_module = sys.modules[__name__]
+    current_module._hybrid_sample = sample
+    current_module._hybrid_supp = supp
+    current_module._hybrid_alphabet = alphabet
+    current_module._hybrid_max_query_length = max_query_length
+    current_module._hybrid_patternset = patternset
+    # Set initial state from BFS phase
+    if parent_dict:
+        current_module._hybrid_parent_dict = parent_dict
+    if dict_iter:
+        current_module._hybrid_dict_iter = dict_iter
+    if all_patternset_local:
+        current_module._hybrid_all_patternset_local = all_patternset_local
+
+
+def _hybrid_worker_dfs(distributed_bfs_queue, n_workers):
+    """Worker function for hybrid BFS-DFS approach.
+    
+    Each worker performs DFS from nodes taken from the distributed BFS queue.
+    Accumulates results in local state and returns them at the end.
+    """
+    import sys
+    current_module = sys.modules[__name__]
+    
+    # Get immutable globals
+    sample = getattr(current_module, '_hybrid_sample', None)
+    supp = getattr(current_module, '_hybrid_supp', None)
+    alphabet = getattr(current_module, '_hybrid_alphabet', None)
+    max_query_length = getattr(current_module, '_hybrid_max_query_length', None)
+    patternset = getattr(current_module, '_hybrid_patternset', None)
+    
+    # Get initial state from BFS phase
+    initial_parent_dict = getattr(current_module, '_hybrid_parent_dict', {})
+    initial_dict_iter = getattr(current_module, '_hybrid_dict_iter', {})
+    all_patternset_local = getattr(current_module, '_hybrid_all_patternset_local', None)
+    
+    # Initialize local state with initial values from BFS phase
+    local_parent_dict = dict(initial_parent_dict) if initial_parent_dict else {}
+    local_dict_iter = dict(initial_dict_iter) if initial_dict_iter else {}
+    local_matching_dict = {}
+    local_non_matching_dict = {}
+    local_results = []
+    
+    # DFS stack
+    stack = []
+    
+    while True:
+        # If stack is empty, try to get a new starting node from BFS queue
+        if not stack:
+            # For Dask Queue, use qsize() to check if empty
+            if distributed_bfs_queue.qsize() > 0:
+                node = distributed_bfs_queue.get()
+                stack.append(node)
+            else:
+                # No more work in BFS queue and DFS stack is empty
+                break
+        
+        # Process from stack (DFS)
+        query = stack.pop()
+        querystring = query._query_string
+        
+        # Process this query
+        query.set_query_matchtest('smarter')
+        q_dict_iter_local = dict(local_dict_iter) if local_dict_iter else {}
+        
+        # Use all_patternset_local if available, otherwise use patternset
+        effective_patternset = all_patternset_local if all_patternset_local else patternset
+        
+        matched = query.match_sample(
+            sample=sample,
+            supp=supp,
+            dict_iter=q_dict_iter_local,
+            patternset=effective_patternset,
+            parent_dict=local_parent_dict
+        )
+        
+        # Update local state
+        local_dict_iter.update(q_dict_iter_local)
+        
+        if matched:
+            local_matching_dict[querystring] = query
+            
+            # Generate children
+            children_list = _next_queries_multidim(
+                query, alphabet, max_query_length, patternset
+            )
+            
+            # Update parent dict for children
+            for child in children_list:
+                local_parent_dict[child._query_string] = query
+            
+            # Add children to stack (DFS: LIFO)
+            stack.extend(children_list)
+            
+            # Record for query tree
+            local_results.append({
+                'querystring': querystring,
+                'query': query,
+                'matched': True,
+                'matched_traces': query._query_matched_traces
+            })
+        else:
+            local_non_matching_dict[querystring] = query
+            local_results.append({
+                'querystring': querystring,
+                'query': query,
+                'matched': False,
+                'matched_traces': None
+            })
+    
+    # Return all accumulated state
+    return {
+        'parent_dict': local_parent_dict,
+        'dict_iter': local_dict_iter,
+        'matching_dict': local_matching_dict,
+        'non_matching_dict': local_non_matching_dict,
+        'results': local_results
+    }
+
+
+def domain_unified_discovery_hybrid_parallel(sample, supp, max_query_length, only_types=False,
+                                              find_descriptive_only=True, all_patternset=None,
+                                              n_workers=None):
+    """Hybrid BFS-DFS parallel version of domain_unified_discovery_smarter.
+    
+    This is an alternative approach to the layer-based BFS parallelization.
+    It uses sequential BFS until a threshold (n_workers nodes), then switches
+    to parallel DFS where each worker explores entire subtrees.
+    
+    Best for: Deep trees with limited workers (8-16), where synchronization
+    barriers in layer-based BFS would be expensive.
+    
+    Args:
+        sample: Sample instance.
+        supp: Float between 0 and 1 which describes the requested support.
+        max_query_length: Maximum query length.
+        only_types: Whether to only consider types.
+        find_descriptive_only: Whether to find only descriptive queries.
+        all_patternset: Optional pre-computed patternset.
+        n_workers: Number of Dask workers (default: CPU count).
+    
+    Returns:
+        Same as domain_unified_discovery_smarter
+    """
+    from dask.distributed import Client, LocalCluster, Queue
+    import multiprocessing as mp
+    from collections import deque
+    
+    # Initialization (same as original)
+    if max_query_length == -1:
+        threshold = ceil(sample._sample_size * supp)
+        trace_length = sorted([len(trace.split()) for trace in sample._sample])
+        max_query_length = trace_length[sample._sample_size - threshold]
+
+    query_dict = {}
+    matching_dict = {}
+    non_matching_dict = {}
+    domain_cnt = sample._sample_event_dimension
+    alphabet = set()
+    gen_event = ';' * domain_cnt
+    gen_event_list = [i for i in gen_event]
+    att_vsdb = sample.get_att_vertical_sequence_database()
+    sample_size = sample._sample_size
+    vsdb = {}
+
+    # Build patternset and vsdb (same as original)
+    if all_patternset:
+        patternset = {}
+        for domain, dom_vsdb in att_vsdb.items():
+            patternset[domain] = set()
+            for key, value in dom_vsdb.items():
+                new_key = ''.join(gen_event_list[:domain] + [key] + gen_event_list[domain:])
+                vsdb[new_key] = value
+                if not only_types:
+                    for item in value.keys():
+                        if len(value[item]) >= 2:
+                            patternset[domain].add(key)
+                            break
+    else:
+        patternset = {}
+        all_patternset_local = {}
+        for domain, dom_vsdb in att_vsdb.items():
+            patternset[domain] = set()
+            all_patternset_local[domain] = {trace_id: set() for trace_id in range(sample_size)}
+            for key, value in dom_vsdb.items():
+                new_key = ''.join(gen_event_list[:domain] + [key] + gen_event_list[domain:])
+                vsdb[new_key] = value
+                if not only_types:
+                    for item in value.keys():
+                        if len(value[item]) >= 2:
+                            all_patternset_local[domain][item].add(key)
+                            patternset[domain].add(key)
+
+    if supp == 1.0:
+        _, min_trace_length = sample.get_sample_min_trace()
+        max_query_length = min(max_query_length, min_trace_length)
+
+    sample_sized_support = ceil(sample._sample_size * supp)
+    alphabet = {symbol for symbol, value in vsdb.items() if len(value) >= sample_sized_support}
+    parent_dict = {}
+    alphabet = sorted(alphabet)
+
+    # Initialize root query
+    query = MultidimQuery()
+    query.set_query_string(gen_event)
+    querystring_root = query._query_string
+    matching_dict[querystring_root] = query
+    parent_dict[querystring_root] = query
+
+    # Get initial children
+    children = _next_queries_multidim(query, alphabet, max_query_length, patternset)
+    parent_dict.update({child._query_string: query for child in children})
+
+    # Initialize query tree
+    query_tree = HyperLinkedTree(ceil(supp*sample._sample_size),
+                                event_dimension=sample._sample_event_dimension)
+
+    # Initialize data structures
+    querycount = 1
+    dictionary = {}
+    non_descriptive = set()
+    dict_iter = {}
+    
+    dictionary[querystring_root] = True
+
+    # If only the root query, return early
+    if not children:
+        result_dict = {}
+        if find_descriptive_only:
+            queryset, query_tree = ht_descriptive_queries(query_tree, set(matching_dict.keys()))
+            result_dict['queryset'] = queryset - {gen_event}
+        else:
+            result_dict['queryset'] = set(matching_dict.keys()) - {gen_event} - {''}
+        result_dict['querycount'] = querycount
+        result_dict['parent_dict'] = parent_dict
+        result_dict['matching_dict'] = matching_dict
+        result_dict['dict_iter'] = dictionary
+        result_dict['query_tree'] = query_tree
+        result_dict['non_matching_dict'] = non_matching_dict
+        result_dict['patternset'] = patternset
+        return result_dict
+
+    n_workers = n_workers or mp.cpu_count()
+
+    # ========================================================================
+    # Phase 1: Sequential BFS until we have at least n_workers nodes in queue
+    # ========================================================================
+    bfs_queue = deque()
+    current_level = children
+    
+    # Process levels sequentially until we have enough nodes for parallel phase
+    while len(bfs_queue) < n_workers and current_level:
+        next_level = []
+        
+        for q in current_level:
+            q.set_query_matchtest('smarter')
+            q_dict_iter_local = dict(dict_iter) if dict_iter else {}
+            
+            matched = q.match_sample(
+                sample=sample, supp=supp, dict_iter=q_dict_iter_local,
+                patternset=all_patternset_local if all_patternset_local else patternset,
+                parent_dict=parent_dict
+            )
+            
+            querycount += 1
+            dictionary[q._query_string] = matched
+            
+            if matched:
+                matching_dict[q._query_string] = q
+                children_list = _next_queries_multidim(q, alphabet, max_query_length, patternset)
+                
+                for child in children_list:
+                    parent_dict[child._query_string] = q
+                
+                # Add to query tree
+                if parent_dict[q._query_string]._query_string == gen_event:
+                    parentstring_for_tree = ''
+                else:
+                    parentstring_for_tree = parent_dict[q._query_string]._query_string
+                
+                parent_vertex = query_tree.find_vertex(parentstring_for_tree)
+                if not query_tree.find_vertex(q._query_string):
+                    vertex = query_tree.insert_query_string(
+                        parent_vertex, q._query_string, query=q,
+                        search_for_parents=False
+                    )
+                    vertex.matched_traces = q._query_matched_traces
+                
+                non_descriptive.add(parent_dict[q._query_string]._query_string)
+                
+                # Add children to next level for sequential processing
+                next_level.extend(children_list)
+                
+                # Also add to BFS queue (for parallel phase when we reach threshold)
+                bfs_queue.extend(children_list)
+                
+            else:
+                non_matching_dict[q._query_string] = q
+                
+            # Update dict_iter
+            if q_dict_iter_local:
+                for key, value in q_dict_iter_local.items():
+                    dict_iter[key] = value
+        
+        current_level = next_level
+    
+    # Note: At this point, we either have enough nodes in bfs_queue for parallel processing
+    # or the tree is small and we'll use the sequential fallback below
+    
+    # If tree is small (never reached n_workers nodes), return sequential result
+    if not bfs_queue:
+        result_dict = {}
+        if find_descriptive_only:
+            queryset, query_tree = ht_descriptive_queries(query_tree, set(matching_dict.keys()))
+            result_dict['queryset'] = queryset - {gen_event}
+        else:
+            result_dict['queryset'] = set(matching_dict.keys()) - {gen_event} - {''}
+        result_dict['querycount'] = querycount
+        result_dict['parent_dict'] = parent_dict
+        result_dict['matching_dict'] = matching_dict
+        result_dict['dict_iter'] = dictionary
+        result_dict['query_tree'] = query_tree
+        result_dict['non_matching_dict'] = non_matching_dict
+        result_dict['patternset'] = patternset
+        return result_dict
+
+    # ========================================================================
+    # Phase 2: Parallel DFS from BFS queue nodes
+    # ========================================================================
+    with LocalCluster(n_workers=n_workers, threads_per_worker=1,
+                      memory_limit='4GB', silence_logs=logging.ERROR) as cluster:
+        client = Client(cluster)
+        
+        try:
+            # Set immutable globals on workers once
+            client.run(
+                _set_hybrid_globals,
+                sample, supp, alphabet, max_query_length, patternset,
+                parent_dict, dict_iter, all_patternset_local
+            )
+            
+            # Create distributed queue for BFS nodes
+            distributed_bfs_queue = Queue()
+            
+            # Add all BFS queue nodes to distributed queue
+            for node in bfs_queue:
+                distributed_bfs_queue.put(node)
+            
+            # Launch exactly n_workers tasks
+            futures = []
+            for _ in range(n_workers):
+                future = client.submit(_hybrid_worker_dfs, distributed_bfs_queue, n_workers)
+                futures.append(future)
+            
+            # Wait for all workers to complete
+            from dask.distributed import wait
+            wait(futures)
+            worker_results = client.gather(futures)
+            
+            # Merge all worker results
+            for result in worker_results:
+                parent_dict.update(result['parent_dict'])
+                dict_iter.update(result['dict_iter'])
+                matching_dict.update(result['matching_dict'])
+                non_matching_dict.update(result['non_matching_dict'])
+                
+                # Process results for query tree and dictionary
+                for r in result['results']:
+                    querystring = r['querystring']
+                    query = r['query']
+                    matched = r['matched']
+                    
+                    querycount += 1
+                    dictionary[querystring] = matched
+                    
+                    if matched:
+                        non_descriptive.add(parent_dict[querystring]._query_string)
+                        
+                        parent_qs = parent_dict[querystring]._query_string
+                        parentstring_for_tree = '' if parent_qs == gen_event else parent_qs
+                        
+                        parent_vertex = query_tree.find_vertex(parentstring_for_tree)
+                        if not query_tree.find_vertex(querystring):
+                            vertex = query_tree.insert_query_string(
+                                parent_vertex, querystring, query=query,
+                                search_for_parents=False
+                            )
+                            vertex.matched_traces = r['matched_traces']
+        
+        finally:
+            client.close()
+    
+    # Final processing (same as original)
+    result_dict = {}
+    if find_descriptive_only:
+        queryset, query_tree = ht_descriptive_queries(query_tree, set(matching_dict.keys()))
+        result_dict['queryset'] = queryset - {gen_event}
+    else:
+        result_dict['queryset'] = set(matching_dict.keys()) - {gen_event} - {''}
+
+    result_dict['querycount'] = querycount
+    result_dict['parent_dict'] = parent_dict
+    result_dict['matching_dict'] = matching_dict
+    result_dict['dict_iter'] = dictionary
+    result_dict['query_tree'] = query_tree
+    result_dict['non_matching_dict'] = non_matching_dict
+    result_dict['patternset'] = patternset
+
+    return result_dict

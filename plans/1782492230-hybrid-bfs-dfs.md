@@ -7,7 +7,7 @@
 - **Previous plan** (batching): Layer-based BFS with batched tasks + worker globals
 - **This plan** (hybrid): Sequential BFS until threshold, then parallel DFS from each node
 
-Do not mix these approaches. Choose one based on your tree characteristics.
+Do not mix these approaches. Implement this as a selectable alternative.
 
 ---
 
