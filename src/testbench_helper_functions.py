@@ -416,7 +416,7 @@ def match_algos(sample_list: list, results: list, iterations: int, j: int|str, m
     for matching in discovery:
         # LOGGER.info('Started %s', matching)
         start= time.time()
-        if matching == 'uni':
+        if matching == 'uni': # THIS IS DUC
             copy_sample = deepcopy(sample)
             args = (copy_sample, supp, 'smarter', False, max_query_length, only_types)
             result_dict = runFunction(bu_discovery_multidim, timeout, args, {})
@@ -435,7 +435,7 @@ def match_algos(sample_list: list, results: list, iterations: int, j: int|str, m
                     query_lengths += len(query.split())
                 if len(queryset) > 0:
                     avg_query_length = query_lengths / len(queryset)
-        elif matching == 'sep':
+        elif matching == 'sep': # THIS IS DUS
             copy_sample = deepcopy(sample)
             args = (copy_sample, supp, 'smarter', True, max_query_length)
             # pr = cProfile.Profile()
@@ -452,7 +452,7 @@ def match_algos(sample_list: list, results: list, iterations: int, j: int|str, m
                 result= time.time()-start
                 searchspace = len(set(result_dict['matching_dict'].keys()))
                 # domain_string = ' '.join(str(e) for e in result_dict['domain_queries'])
-        elif matching == 'sps':
+        elif matching == 'sps': # GUESS: BSS Aber woher Breadth-first?
             copy_sample = deepcopy(sample)
             args = (copy_sample, supp, 'pattern-split-sep', True, max_query_length)
             result_dict = runFunction(bu_discovery_multidim, timeout, args, {})
@@ -468,7 +468,7 @@ def match_algos(sample_list: list, results: list, iterations: int, j: int|str, m
                 queryset = queryset3
                 searchspace = len(set(result_dict['matching_dict'].keys()))
                 #max_query= sorted(queryset, key=len)[-1].count(' ') +1
-        elif matching == 'ups':
+        elif matching == 'ups': #GUESS: BSC
             copy_sample = deepcopy(sample)
             args = (copy_sample, supp, True, True, 'type_first', max_query_length)
 

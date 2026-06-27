@@ -34,7 +34,7 @@ def discovery_bu_pts_multidim(sample:MultidimSample, supp:float, use_tree_struct
         Query Discovery by using a variant of pattern-type-split (BU) algorithm.
         Creates separate structures for pattern- and type-queries and combines them afterwards.
         Lastly tries to syntactically prune non-descriptive queries.
-        The algorithm mines each dimension separately and joins them afterwards.
+        The algorithm mines each dimension separately and joins them afterwards. PROBABLY WRONG
 
         Args:
             sample: Sample instance.
