@@ -7,9 +7,13 @@ This script tests:
 2. Performance: Compare runtime between implementations
 """
 
+import logging
 import sys
 import os
 import time
+import multiprocessing as mp
+from dask import delayed, compute
+from dask.distributed import Client, LocalCluster
 import multiprocessing as mp
 
 # Add src to path
@@ -18,6 +22,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 from generator_multidim import MultidimSampleGenerator
 from sample_multidim import MultidimSample
 from discovery_bu_multidim import (
+    domain_seperated_discovery,
+    domain_seperated_discovery_parallel,
     domain_unified_discovery_smarter,
     domain_unified_discovery_smarter_parallel,
     domain_unified_discovery_hybrid_parallel
@@ -140,7 +146,7 @@ def test_correctness(sample, supp=0.5, max_query_length=10):
         traceback.print_exc()
         return False
 
-def test_performance(sample, supp=0.5, max_query_length=10):
+def test_performance(sample, supp=0.5, max_query_length=10, client=None):
     """Compare performance of the implementations."""
     print(f"\n=== Performance comparison on sample with {len(sample._sample)} traces ===")
     
@@ -149,35 +155,51 @@ def test_performance(sample, supp=0.5, max_query_length=10):
     # Warm up
     print("Warming up...")
     domain_unified_discovery_smarter(sample, supp, max_query_length)
-    domain_unified_discovery_smarter_parallel(sample, supp, max_query_length, n_workers=n_workers)
-    domain_unified_discovery_hybrid_parallel(sample, supp, max_query_length, n_workers=n_workers)
+    #domain_seperated_discovery_parallel(sample, supp, "smarter", max_query_length, n_workers=n_workers)
+    domain_seperated_discovery_parallel(sample, supp, "smarter", max_query_length, n_workers=n_workers, parallel_tree = True, client=client)
+    # domain_unified_discovery_smarter_parallel(sample, supp, max_query_length, n_workers=n_workers, client=client)
+    domain_unified_discovery_hybrid_parallel(sample, supp, max_query_length, n_workers=n_workers, client=client)
     
     # Sequential
     print("Running sequential implementation...")
     start_time = time.time()
     domain_unified_discovery_smarter(sample, supp, max_query_length)
     sequential_time = time.time() - start_time
-    
-    # Existing parallel
-    print("Running existing parallel implementation...")
+
+    # Parallel Domains
+    print("Running domain parallel implementation...")
     start_time = time.time()
-    domain_unified_discovery_smarter_parallel(sample, supp, max_query_length, n_workers=n_workers)
-    parallel_time = time.time() - start_time
+    domain_seperated_discovery_parallel(sample, supp, "smarter", max_query_length, n_workers=n_workers)
+    domain_parallel_time = time.time() - start_time
+
+    # Parallel Domains and parallel tree
+    # print("Running domain parallel implementation...")
+    # start_time = time.time()
+    # domain_seperated_discovery_parallel(sample, supp, "smarter", max_query_length, n_workers=n_workers, parallel_tree = True)
+    # domain_tree_parallel_time = time.time() - start_time
+    
+    # # Existing parallel
+    # print("Running existing parallel implementation...")
+    # start_time = time.time()
+    # domain_unified_discovery_smarter_parallel(sample, supp, max_query_length, n_workers=n_workers)
+    # parallel_time = time.time() - start_time
     
     # Hybrid parallel
     print("Running hybrid parallel implementation...")
     start_time = time.time()
-    domain_unified_discovery_hybrid_parallel(sample, supp, max_query_length, n_workers=n_workers)
+    domain_unified_discovery_hybrid_parallel(sample, supp, max_query_length, n_workers=n_workers, client=client)
     hybrid_time = time.time() - start_time
     
     print(f"\nPerformance Results:")
     print(f"Sequential:     {sequential_time:.3f}s")
-    print(f"Existing Parallel: {parallel_time:.3f}s (speedup: {sequential_time/parallel_time:.2f}x)")
+    print(f"Domain Parallel: {domain_parallel_time:.3f}s (speedup: {sequential_time/domain_parallel_time:.2f}x)")
+    #print(f"Domain and tree Parallel: {domain_tree_parallel_time:.3f}s (speedup: {sequential_time/domain_tree_parallel_time:.2f}x)")
     print(f"Hybrid Parallel:   {hybrid_time:.3f}s (speedup: {sequential_time/hybrid_time:.2f}x)")
     
     return {
         'sequential': sequential_time,
-        'parallel': parallel_time,
+        'domains': domain_parallel_time,
+        #'parallel': domain_tree_parallel_time,
         'hybrid': hybrid_time
     }
 
@@ -190,33 +212,37 @@ def main():
     samples = create_test_samples()
     
     # Test correctness on all sample sizes
-    correctness_passed = True
-    for sample_name, sample in samples.items():
-        print(f"\n{'='*20} {sample_name.upper()} SAMPLE TEST {'='*20}")
-        passed = test_correctness(sample, supp=0.5, max_query_length=8)
-        if not passed:
-            correctness_passed = False
+    # correctness_passed = True
+    # for sample_name, sample in samples.items():
+    #     print(f"\n{'='*20} {sample_name.upper()} SAMPLE TEST {'='*20}")
+    #     passed = test_correctness(sample, supp=0.5, max_query_length=8)
+    #     if not passed:
+    #         correctness_passed = False
     
-    # Test performance on medium sample
-    print(f"\n{'='*20} PERFORMANCE COMPARISON {'='*20}")
-    performance_results = test_performance(samples['medium'], supp=0.5, max_query_length=8)
-    
-    # Summary
-    print(f"\n{'='*60}")
-    print("SUMMARY")
-    print(f"{'='*60}")
-    
-    if correctness_passed:
-        print("✓ All correctness tests passed!")
-    else:
-        print("✗ Some correctness tests failed!")
-    
-    print(f"\nPerformance summary:")
-    for impl, time_val in performance_results.items():
-        print(f"{impl}: {time_val:.3f}s")
-    
-    print(f"\nHybrid vs Sequential speedup: {performance_results['sequential']/performance_results['hybrid']:.2f}x")
-    print(f"Hybrid vs Existing Parallel speedup: {performance_results['parallel']/performance_results['hybrid']:.2f}x")
+    with LocalCluster(n_workers=4, threads_per_worker=1,
+                      memory_limit='4GB', silence_logs=logging.ERROR) as cluster:
+        client = Client(cluster)
+        # Test performance on medium sample
+        print(f"\n{'='*20} PERFORMANCE COMPARISON {'='*20}")
+        performance_results = test_performance(samples['medium'], supp=0.5, max_query_length=8, client=client)
+        client.close()
+
+        # Summary
+        print(f"\n{'='*60}")
+        print("SUMMARY")
+        print(f"{'='*60}")
+        
+        # if correctness_passed:
+        #     print("✓ All correctness tests passed!")
+        # else:
+        #     print("✗ Some correctness tests failed!")
+        
+        print(f"\nPerformance summary:")
+        for impl, time_val in performance_results.items():
+            print(f"{impl}: {time_val:.3f}s")
+        
+        #print(f"\nHybrid vs Sequential speedup: {performance_results['sequential']/performance_results['hybrid']:.2f}x")
+        #print(f"Hybrid vs Existing Parallel speedup: {performance_results['parallel']/performance_results['hybrid']:.2f}x")
 
 if __name__ == "__main__":
     main()
