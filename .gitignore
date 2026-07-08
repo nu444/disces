@@ -17,7 +17,8 @@ main.pdf
 #MacOS System Files
 *.DS_Store
 
-datasets/synt/*
+
+datasets/*
 experiments/experiment_results/*
 
 # Not exclude
