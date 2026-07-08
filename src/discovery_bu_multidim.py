@@ -1120,7 +1120,6 @@ def domain_seperated_discovery(sample, supp, matchtest, max_query_length:int):
                             non_matching.add(querystring)
             descriptive_query_list.update(matching_queryset)
 
-    non_descriptive = set()
     
     result_dict = {}
     # result_dict['queryset'] = descriptive_query_list - non_descriptive
@@ -2707,3 +2706,397 @@ def _build_result(
     return result_dict
 
 
+#-------------------
+#DOUBLE PARALLEL DOMAINS
+
+def _chunk(seq, n_chunks):
+    """Teilt seq per Round-Robin in bis zu n_chunks möglichst gleich große Listen.
+    Round-Robin statt Slicing, weil query_pairs_v2 (sorted product) systematische
+    Nachbarschafts-Muster hat, die bei Slices die Kosten pro Batch ungleich verteilen würden.
+    """
+    chunks = [[] for _ in range(n_chunks)]
+    for i, item in enumerate(seq):
+        chunks[i % n_chunks].append(item)
+    return [c for c in chunks if c]
+
+
+def _process_pair_batch(pairs, non_empty_keys, all_dictionary, parent_dict_snapshot,
+                         query_list, matchtest, sample, supp, max_query_length,
+                         gen_event, all_patternset, dict_iter):
+    """Verarbeitet einen Batch von 'pair'-Tupeln aus query_pairs_v2 (Kern der ehemaligen
+    'for pair in query_pairs_v2'-Schleife), ohne den geteilten Tree oder globale
+    non_matching/parent_dict-Strukturen zu mutieren.
+
+    Statt direktem Tree-Insert werden (parent_string, querystring, query) Tripel
+    gesammelt und zurückgegeben - der Tree-Aufbau passiert danach seriell im
+    Hauptprozess, weil Eltern-Vertices vor Kind-Vertices existieren müssen.
+
+    local_non_matching/local_parent_dict gelten nur innerhalb dieses Batches - dadurch
+    profitieren pairs im selben Batch weiterhin vom Pruning, Batches untereinander
+    aber nicht mehr. Das ist rein eine Performance-Einbuße, keine Korrektheitsfrage:
+    match_sample() liefert für übersprungene Kandidaten ohnehin False.
+    """
+    local_parent_dict = dict(parent_dict_snapshot)
+    local_non_matching = set()
+
+    pair_matching_map = {}
+    pair_non_matching_map = {}
+    descriptive = set()
+    matchings_local = {}
+    query_dict_local = {}
+    tree_inserts = []
+
+    for pair in pairs:
+        pair_matching = []
+        pair_non_matching = []
+
+        # --- unveraendert aus dem Original uebernommen: Bestimmung der Parent-Tupel ---
+        # (wird hier nicht weiterverwendet, aber für Aequivalenz zum Original beibehalten,
+        #  falls parent_tuples/parent_tuple_count/parent_tuple_doms an anderer Stelle
+        #  der Originalpipeline noch gebraucht werden sollten)
+        parent_tuples = []
+        parent_tuple_count = []
+        parent_tuple_doms = []
+
+        for idx, domain, dom_tuple in zip(range(len(pair)), non_empty_keys.keys(), pair):
+            if dom_tuple:
+                if dom_tuple in local_parent_dict:
+                    parent_string = local_parent_dict[dom_tuple]._query_string
+                    if parent_string == gen_event:
+                        parent_string = ''
+                else:
+                    query = MultidimQuery()
+                    query.set_query_string(dom_tuple, recalculate_attributes=False)
+                    parent = query._parent()
+                    parent_string = parent._query_string
+            else:
+                parent_string = ''
+
+            parent_tuple_list = list(pair)
+            parent_tuple_list[idx] = parent_string
+            parent_tuple = tuple(parent_tuple_list)
+
+            if parent_tuple != pair:
+                parent_tuple_count.append(len([i for i in parent_tuple if i]))
+                parent_tuples.append(parent_tuple)
+                parent_tuple_doms.append([i for i, element in enumerate(parent_tuple) if element])
+
+        poss_queries_v2 = set()
+
+        if '' in pair or gen_event in pair:
+            domain_indeces_dict = {
+                dom_idx: pair[i] for i, dom_idx in enumerate(non_empty_keys.keys())
+                if pair[i] not in ['', gen_event]
+            }
+            domain_indeces = list(non_empty_keys.keys())
+        else:
+            domain_indeces = list(non_empty_keys.keys())
+            domain_indeces_dict = {
+                domain_idx: domain_string
+                for domain_idx, domain_string in zip(domain_indeces, pair)
+            }
+
+        if len(domain_indeces_dict) <= 1:
+            matching_queryset = set()
+            if domain_indeces_dict:
+                querystring = list(domain_indeces_dict.values())[0]
+                pair_matching.append(querystring)
+                descriptive.add(querystring)
+                matching_queryset.add(querystring)
+
+                if querystring in local_parent_dict:
+                    parentstring = local_parent_dict[querystring]._query_string
+                else:
+                    temp_query = MultidimQuery()
+                    temp_query.set_query_string(querystring, recalculate_attributes=False)
+                    parent = temp_query._parent()
+                    parentstring = parent._query_string
+
+                if parentstring == gen_event and matchtest == 'smarter':
+                    parentstring = ''
+
+                tree_inserts.append((parentstring, querystring, query_list[querystring]))
+        else:
+            poss_queries_v2 = _merge_domain_queries(
+                domain_indeces_dict, all_dictionary, max_query_length, supp
+            )
+            poss_query_list = set()
+
+            if poss_queries_v2:
+                adapted_querystring_dict = adapted_querystring(domain_indeces_dict, query_list)
+
+                for pair2 in poss_queries_v2:
+                    if pair2 and domain_indeces_dict:
+                        querystring = pos2query(
+                            domain_indeces_dict, pair2, adapted_querystring_dict, max_query_length
+                        )
+                        if querystring == gen_event or not querystring:
+                            continue
+                        poss_query_list.add(querystring)
+
+            matching_queryset = set()
+
+            if poss_query_list:
+                for querystring in poss_query_list:
+                    poss_query = MultidimQuery()
+                    poss_query.set_query_string(querystring, recalculate_attributes=False)
+                    parent = poss_query._parent()
+                    querystring = poss_query._query_string
+                    poss_query.set_query_matchtest('smarter')
+                    local_parent_dict[querystring] = parent
+
+                    if parent._query_string not in local_non_matching:
+                        match = poss_query.match_sample(
+                            sample, supp, parent_dict=local_parent_dict,
+                            patternset=all_patternset, dict_iter=dict_iter
+                        )
+                        matchings_local[querystring] = match
+
+                        if match and len(querystring.split()) <= max_query_length:
+                            query_dict_local[querystring] = poss_query
+                            pair_matching.append(querystring)
+                            matching_queryset.add(querystring)
+                            tree_inserts.append((parent._query_string, querystring, poss_query))
+                        else:
+                            pair_non_matching.append(querystring)
+                            local_non_matching.add(querystring)
+
+                descriptive.update(matching_queryset)
+
+        pair_matching_map[pair] = pair_matching
+        pair_non_matching_map[pair] = pair_non_matching
+
+    return {
+        'pair_matching_map': pair_matching_map,
+        'pair_non_matching_map': pair_non_matching_map,
+        'descriptive': descriptive,
+        'matchings': matchings_local,
+        'query_dict': query_dict_local,
+        'new_parent_entries': {k: v for k, v in local_parent_dict.items() if k not in parent_dict_snapshot},
+        'tree_inserts': tree_inserts,
+    }
+
+
+def _build_tree_from_inserts(mixed_query_tree, tree_inserts):
+    """Fuegt gesammelte (parent_string, querystring, query) Tripel seriell in den Tree ein.
+    Iterativ statt einmalig sortiert, da Inserts aus verschiedenen Batches stammen und
+    die Eltern-Kind-Reihenfolge nicht global vorsortiert ist.
+    """
+    pending = tree_inserts
+    while pending:
+        still_pending = []
+        progressed = False
+        for parent_string, querystring, query_obj in pending:
+            if mixed_query_tree.find_vertex(querystring):
+                continue
+            parent_vertex = mixed_query_tree.find_vertex(parent_string)
+            if parent_vertex is not None:
+                mixed_query_tree.insert_query_string(
+                    parent_vertex, querystring, query=query_obj, search_for_parents=False
+                )
+                progressed = True
+            else:
+                still_pending.append((parent_string, querystring, query_obj))
+        if not progressed:
+            # Sollte nicht passieren, ausser bei kaputten Parent-Referenzen -
+            # dann lieber sichtbar machen statt endlos zu haengen.
+            unresolved = [t[1] for t in still_pending]
+            raise RuntimeError(
+                f"Konnte {len(unresolved)} Tree-Inserts nicht platzieren, "
+                f"fehlende Eltern fuer: {unresolved[:5]}..."
+            )
+        pending = still_pending
+
+
+def domain_seperated_discovery_double_parallel(sample, supp, matchtest, max_query_length: int,
+                                        use_parallel=True, n_workers=None, parallel_tree=False,
+                                        client=None):
+    """Parallele Version von domain_seperated_discovery mittels Dask.
+
+    Parallelisiert zwei unabhaengige Phasen:
+      1. Die Discovery pro Domain (_process_single_domain), embarrassingly parallel.
+      2. Die Verarbeitung der Domain-Query-Paare (ehemals 'for pair in query_pairs_v2'),
+         gebatcht in ca. 3x n_workers Chunks statt eines Tasks pro Pair, um
+         Task-Overhead klein zu halten und trotzdem Lastbalance ueber work stealing
+         zu ermoeglichen.
+
+    Der Query-Tree wird bewusst NICHT parallel mutiert (Vertices sind nicht
+    thread-/prozesssicher gegen konkurrierendes Insert), sondern seriell im
+    Hauptprozess aus gesammelten (parent, child, query)-Tripeln aufgebaut, nachdem
+    alle Batch-Resultate vorliegen.
+
+    Args:
+        sample: Sample instance.
+        supp: Float zwischen 0 und 1, der geforderte Support.
+        matchtest: String zur Bestimmung des Matchtest-Typs.
+        max_query_length: Maximale Querylaenge.
+        use_parallel: Falls False, Fallback auf sequentielle Ausfuehrung.
+        n_workers: Anzahl Dask-Worker (default: CPU-Anzahl). Wird auch zur
+            Bestimmung der Batch-Anzahl fuer Phase 2 genutzt.
+        parallel_tree: Wird an domain_unified_discovery_hybrid_parallel
+            durchgereicht (Phase 1).
+        client: Dask distributed Client. Falls gesetzt, wird er zum Scatter'n
+            der grossen read-only Strukturen (sample, all_dictionary, query_list,
+            parent_dict-Snapshot) fuer Phase 2 genutzt, um wiederholtes Pickling
+            pro Batch zu vermeiden.
+
+    Returns:
+        Wie domain_seperated_discovery: dict mit 'queryset', 'matching_dict',
+        'domain_queries', 'merged queries'.
+    """
+
+    sample_set = sample._sample
+    sample_size = len(sample_set)
+    domain_cnt = sample_set[0].split(' ')[0].count(';')
+
+    if domain_cnt == 1:
+        return domain_unified_discovery_smarter(
+            sample=sample, supp=supp, max_query_length=max_query_length,
+            find_descriptive_only=True
+        )
+
+    if supp == 1.0:
+        _, min_trace_length = sample.get_sample_min_trace()
+        max_query_length = min(max_query_length, min_trace_length)
+
+    query_dict = {}
+    dict_iter = {}
+    parent_dict = {}
+    dim_sample_dict = sample.get_dim_sample_dict()
+
+    domain_query_list = []
+    all_dictionary = {}
+    query_list = {}
+    gen_event = ';' * domain_cnt
+    patternset = {}
+    all_patternset = {domain: {trace_id: set() for trace_id in range(sample_size)}
+                      for domain in dim_sample_dict.keys()}
+
+    if not use_parallel:
+        return domain_seperated_discovery(sample, supp, matchtest, max_query_length)
+
+    n_workers = n_workers or mp.cpu_count()
+
+    # --- Phase 1: Domain-Discovery, embarrassingly parallel ---
+    tasks = []
+    for domain, domain_sample in dim_sample_dict.items():
+        task = delayed(_process_single_domain)(
+            domain, domain_sample, supp, max_query_length, sample_size, parallel_tree, client
+        )
+        tasks.append(task)
+
+    results = compute(*tasks)
+
+    mixed_query_tree = None
+
+    for result in results:
+        domain = result['domain']
+        result_dict = result['result_dict']
+        pos_dict = result['pos_dict']
+        domain_queryset = result['domain_queryset']
+        all_patternset_domain = result['all_patternset_domain']
+
+        all_patternset[domain] = all_patternset_domain
+
+        query_list.update(result['query_list'])
+
+        if result['dict_iter']:
+            dict_iter.update(result['dict_iter'])
+
+        if result['parent_dict']:
+            parent_dict.update(result['parent_dict'])
+
+        for domain_query in domain_queryset:
+            if gen_event == domain_query or not domain_query:
+                continue
+            all_dictionary[domain_query] = {
+                'trace_instances': pos_dict[domain_query],
+                'occurences': len(pos_dict[domain_query])
+            }
+
+        domain_query_list.append(list(domain_queryset))
+
+        if domain == 0:
+            mixed_query_tree = result['query_tree']
+        else:
+            domain_tree = result['query_tree']
+            root_vertex_domain = domain_tree.get_root()
+            root_vertex = mixed_query_tree.get_root()
+            child_vertices = root_vertex_domain.child_vertices
+            for child_vertex in child_vertices:
+                mixed_query_tree.insert_query_string(
+                    root_vertex, child_vertex.query_string,
+                    query=child_vertex.query, search_for_parents=False
+                )
+
+    descriptive_query_list = set()
+    non_empty_keys = {i: dom_list for i, dom_list in enumerate(domain_query_list)}
+    empty_domains = set()
+
+    for dom, dom_list in non_empty_keys.items():
+        dom_list.append('')
+
+    for dom in empty_domains:
+        del non_empty_keys[dom]
+
+    query_pairs_v2 = sorted(product(*non_empty_keys.values()))
+    pair_dict_matching = {}
+    pair_dict_non_matching = {}
+    matchings = {}
+
+    # --- Phase 2: Pair-Verarbeitung, gebatcht parallel ---
+    # Faustregel: ~3x n_workers Batches fuer Lastbalance via work stealing, aber
+    # gedeckelt, damit einzelne Batches bei sehr vielen Pairs nicht winzig werden
+    # bzw. bei wenigen Pairs nicht mehr Batches als Pairs entstehen.
+    n_chunks = max(1, min(n_workers * 3, max(1, len(query_pairs_v2) // 20)))
+    pair_batches = _chunk(query_pairs_v2, n_chunks)
+
+    if client is not None:
+        sample_f = client.scatter(sample, broadcast=True)
+        all_dict_f = client.scatter(all_dictionary, broadcast=True)
+        query_list_f = client.scatter(query_list, broadcast=True)
+        parent_snap_f = client.scatter(dict(parent_dict), broadcast=True)
+        patternset_f = client.scatter(all_patternset, broadcast=True)
+        dict_iter_f = client.scatter(dict_iter, broadcast=True)
+    else:
+        sample_f = sample
+        all_dict_f = all_dictionary
+        query_list_f = query_list
+        parent_snap_f = dict(parent_dict)
+        patternset_f = all_patternset
+        dict_iter_f = dict_iter
+
+    batch_tasks = [
+        delayed(_process_pair_batch)(
+            batch, non_empty_keys, all_dict_f, parent_snap_f, query_list_f,
+            matchtest, sample_f, supp, max_query_length, gen_event,
+            patternset_f, dict_iter_f
+        )
+        for batch in pair_batches
+    ]
+    batch_results = compute(*batch_tasks)
+
+    all_tree_inserts = []
+    for res in batch_results:
+        pair_dict_matching.update(res['pair_matching_map'])
+        pair_dict_non_matching.update(res['pair_non_matching_map'])
+        descriptive_query_list.update(res['descriptive'])
+        matchings.update(res['matchings'])
+        query_dict.update(res['query_dict'])
+        parent_dict.update(res['new_parent_entries'])
+        all_tree_inserts.extend(res['tree_inserts'])
+
+    # --- Tree-Aufbau seriell: Eltern muessen vor Kindern existieren ---
+    _build_tree_from_inserts(mixed_query_tree, all_tree_inserts)
+
+    queryset = set()
+
+    result_dict = {}
+    result_dict['queryset'], mixed_query_tree = ht_descriptive_queries(
+        mixed_query_tree, descriptive_query_list
+    )
+    result_dict['matching_dict'] = query_dict
+    result_dict['domain_queries'] = [len(domain_list) for domain_list in domain_query_list]
+    result_dict['merged queries'] = len(queryset)
+
+    return result_dict
